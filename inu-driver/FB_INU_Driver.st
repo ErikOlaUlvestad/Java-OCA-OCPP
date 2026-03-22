@@ -4,90 +4,102 @@
 
    Call once per scan cycle BEFORE any FB_INU_Device instances.
 
-   Library dependencies (add to CODESYS project references):
-     • SysComPort  (SysCom.library)
-     • SysMemory   (SysMemory.library)
-     • Standard    (standard IEC function blocks: TON)
+   Library dependencies:
+     SysComPort  (SysCom.library)   — COM port open/read/write
+     SysMemory   (SysMemory.library)— SysMemCpy / SysMemSet
+     Standard                       — TON
 
    RS-485 wiring note:
-     bTxEnable output must be wired to the DE/RE pin of the
+     bTxEnable output MUST be wired to the DE/RE pin of the
      RS-485 transceiver (e.g. PCD7.F120 terminal pin 6).
-     It is HIGH during transmission and LOW during reception.
+     HIGH = transmit, LOW = receive.
+
+   Protocol overview:
+     • Every exchange is master-initiated (PCD = master).
+     • TX frame: SOF(0A 02) + stuffed payload + EOF(0A 03)
+       — payload bytes containing 0x0A are doubled before sending
+     • RX frame: same structure; de-stuff before parsing
+     • EOF detection: 0x0A 0x03 is unambiguous end-of-frame in raw
+       stream because 0x0A in payload is always doubled to 0x0A 0x0A
    ============================================================ *)
 
 FUNCTION_BLOCK FB_INU_Driver
 
 VAR_INPUT
-    bEnable         : BOOL;             (* FALSE = close port and stop       *)
-    sComPort        : STRING := 'COM1'; (* port name, e.g. 'COM1'            *)
-    dwBaudRate      : DWORD  := 9600;   (* baud rate                         *)
-    byDataBits      : BYTE   := 8;      (* 7 or 8                            *)
-    byStopBits      : BYTE   := 1;      (* 1 or 2                            *)
-    byParity        : BYTE   := 0;      (* 0=none  1=odd  2=even             *)
-    tRxTimeout      : TIME   := GVL_INU.INU_RX_TIMEOUT_DFL;
-    tTurnaround     : TIME   := GVL_INU.INU_TURNAROUND_DFL;
-    byMaxRetries    : BYTE   := GVL_INU.INU_MAX_RETRIES;
+    bEnable         : BOOL;
+    sComPort        : STRING  := 'COM1';
+    dwBaudRate      : DWORD   := GVL_INU.INU_BAUD_RATE;   (* 19200 *)
+    byDataBits      : BYTE    := GVL_INU.INU_DATA_BITS;   (* 8    *)
+    byStopBits      : BYTE    := GVL_INU.INU_STOP_BITS;   (* 1    *)
+    byParity        : BYTE    := GVL_INU.INU_PARITY;      (* None *)
+    tRxTimeout      : TIME    := GVL_INU.INU_RX_TIMEOUT_DFL;
+    tTurnaround     : TIME    := GVL_INU.INU_TURNAROUND_DFL;
+    byMaxRetries    : BYTE    := GVL_INU.INU_MAX_RETRIES;
 END_VAR
 
 VAR_OUTPUT
-    bReady          : BOOL;             (* TRUE when port open and polling   *)
-    bError          : BOOL;             (* TRUE on fatal COM error           *)
-    dwErrorCode     : DWORD;            (* SysComPort error code             *)
-    bTxEnable       : BOOL;             (* RS-485 DE/RE — wire to DO pin     *)
+    bReady          : BOOL;
+    bError          : BOOL;
+    dwErrorCode     : DWORD;
+    bTxEnable       : BOOL;    (* RS-485 DE/RE — wire to digital output *)
 
-    (* Diagnostics *)
     eState          : E_INU_DriverState;
     uiTxFrameCount  : UINT;
     uiRxFrameCount  : UINT;
     uiErrorCount    : UINT;
-    iActiveSlot     : INT;              (* slot index currently being polled *)
-    iNodeCount      : INT;              (* number of registered devices      *)
+    iActiveSlot     : INT;
+    iNodeCount      : INT;
 END_VAR
 
 VAR
-    (* SysComPort handle and settings (SysCom.library) *)
-    hCom            : DWORD;            (* RTS_IEC_HANDLE                    *)
+    (* SysComPort *)
+    hCom            : DWORD;   (* RTS_IEC_HANDLE *)
     ComSettings     : COM_Settings;
-    eComResult      : UDINT;            (* RTS_IEC_RESULT                    *)
+    eComResult      : UDINT;   (* RTS_IEC_RESULT *)
     bPortOpen       : BOOL;
 
-    (* State machine housekeeping *)
+    (* State machine *)
     eStatePrev      : E_INU_DriverState;
     bStateEntry     : BOOL;
     tStateTimer     : TON;
     tRxTimer        : TON;
-    dwTickCounter   : DWORD;            (* incremented every scan            *)
+    dwTickCounter   : DWORD;
 
     (* TX *)
     abyTxBuf        : ARRAY[0..63] OF BYTE;
     byTxLen         : BYTE;
-    dwTxWritten     : UDINT;            (* RTS_IEC_SIZE                      *)
-    tTxCalc         : TIME;             (* computed TX-completion delay      *)
+    dwTxWritten     : UDINT;
+    tTxCalc         : TIME;
     dwTxTimeMs      : DWORD;
 
-    (* RX *)
+    (* RX raw *)
     abyRxBuf        : ARRAY[0..63] OF BYTE;
     byRxLen         : BYTE;
     byRxByte        : BYTE;
     dwRxRead        : UDINT;
     iRxLoop         : INT;
+
+    (* RX de-stuffed — written by DeStuffRxBuffer, read by ParseResponse *)
+    abyRxDestuffed  : ARRAY[0..63] OF BYTE;
+    byRxDestuffLen  : BYTE;
+
     bParseOk        : BOOL;
 
-    (* Round-robin scheduler *)
-    iSchedulerIdx   : INT;              (* next slot to evaluate             *)
-    byCurrentAddr   : BYTE;            (* address of node being polled      *)
-    iCurrentSlot    : INT;             (* slot index of node being polled   *)
+    (* Scheduler *)
+    iSchedulerIdx   : INT;
+    byCurrentAddr   : BYTE;
+    iCurrentSlot    : INT;
     byRetryCount    : BYTE;
 
-    (* Registered device table (written by RegisterDevice METHOD) *)
+    (* Registered device table *)
     abyNodeAddr     : ARRAY[0..15] OF BYTE;
+    aeCardType      : ARRAY[0..15] OF E_INU_CardType;
     abNodeActive    : ARRAY[0..15] OF BOOL;
-    iNodeCount_priv : INT;              (* internal counter (exposed via iNodeCount output) *)
+    iNodeCount_priv : INT;
 
-    (* Result buffers — shared with FB_INU_Device via pointer *)
+    (* Result + command buffers — shared with FB_INU_Device via pointer *)
     aResults        : ARRAY[0..15] OF DUT_INU_NodeResult;
 
-    (* Edge detection *)
     bEnablePrev     : BOOL;
 END_VAR
 
@@ -98,11 +110,9 @@ END_VAR
 dwTickCounter := dwTickCounter + 1;
 iNodeCount    := iNodeCount_priv;
 
-(* State-entry flag: TRUE only on the first scan in a new state *)
 bStateEntry := (eState <> eStatePrev);
 eStatePrev  := eState;
 
-(* Falling edge on bEnable → force DISABLED *)
 IF bEnablePrev AND NOT bEnable THEN
     eState := E_INU_DriverState.DISABLED;
 END_IF
@@ -112,8 +122,8 @@ CASE eState OF
 
     (* -------------------------------------------------------- *)
     E_INU_DriverState.DISABLED:
-        bReady     := FALSE;
-        bTxEnable  := FALSE;
+        bReady    := FALSE;
+        bTxEnable := FALSE;
         IF bPortOpen THEN
             SysComClose(hCom := hCom, pResult := ADR(eComResult));
             bPortOpen := FALSE;
@@ -125,26 +135,24 @@ CASE eState OF
     (* -------------------------------------------------------- *)
     E_INU_DriverState.INIT:
         IF bStateEntry THEN
-            (* Configure COM port parameters *)
             ComSettings.ulBaudrate := dwBaudRate;
             ComSettings.byDataBits := byDataBits;
             ComSettings.byStopBits := byStopBits;
             ComSettings.byParity   := byParity;
-            ComSettings.ulTimeout  := 0;   (* non-blocking reads *)
+            ComSettings.ulTimeout  := 0;  (* non-blocking reads *)
 
             hCom := SysComOpen(szPort := sComPort, pResult := ADR(eComResult));
-
             IF eComResult = UDINT#0 THEN   (* ERR_OK *)
                 eComResult := SysComSetSettings(
-                    hCom     := hCom,
+                    hCom      := hCom,
                     pSettings := ADR(ComSettings),
                     pResult   := ADR(eComResult));
-                bPortOpen      := TRUE;
-                bError         := FALSE;
-                dwErrorCode    := 0;
-                iSchedulerIdx  := 0;
-                byRetryCount   := 0;
-                eState         := E_INU_DriverState.IDLE;
+                bPortOpen     := TRUE;
+                bError        := FALSE;
+                dwErrorCode   := 0;
+                iSchedulerIdx := 0;
+                byRetryCount  := 0;
+                eState        := E_INU_DriverState.IDLE;
             ELSE
                 dwErrorCode := UDINT_TO_DWORD(eComResult);
                 bError      := TRUE;
@@ -156,11 +164,8 @@ CASE eState OF
     E_INU_DriverState.IDLE:
         bReady := TRUE;
         IF NOT bEnable THEN
-            eState := E_INU_DriverState.DISABLED;
-            RETURN;
+            eState := E_INU_DriverState.DISABLED; RETURN;
         END_IF
-
-        (* Round-robin: find next registered device due for polling *)
         iCurrentSlot := FindNextPollSlot();
         IF iCurrentSlot >= 0 THEN
             byCurrentAddr := abyNodeAddr[iCurrentSlot];
@@ -168,30 +173,24 @@ CASE eState OF
             byRetryCount  := 0;
             eState        := E_INU_DriverState.BUILD_FRAME;
         END_IF
-        (* If no devices registered, stay IDLE *)
 
     (* -------------------------------------------------------- *)
     E_INU_DriverState.BUILD_FRAME:
         SysMemSet(pDest := ADR(abyTxBuf), uiValue := 0, uiCount := 64);
         byTxLen := 0;
 
-        (* Call frame-builder METHOD *)
         bParseOk := BuildPollFrame(
-            byAddr  := byCurrentAddr,
-            pBuf    := ADR(abyTxBuf),
-            pLen    := ADR(byTxLen));
+            byAddr    := byCurrentAddr,
+            eCardType := aeCardType[iCurrentSlot],
+            pBuf      := ADR(abyTxBuf),
+            pLen      := ADR(byTxLen));
 
-        IF bParseOk THEN
-            eState := E_INU_DriverState.TX_ENABLE;
-        ELSE
-            (* BuildPollFrame returned FALSE — spec not yet implemented *)
-            (* Remove this branch once BuildPollFrame is filled in      *)
-            eState := E_INU_DriverState.RETRY;
-        END_IF
+        eState := SEL(bParseOk,
+                      E_INU_DriverState.RETRY,
+                      E_INU_DriverState.TX_ENABLE);
 
     (* -------------------------------------------------------- *)
     E_INU_DriverState.TX_ENABLE:
-        (* Assert RS-485 DE/RE and wait for driver to stabilise *)
         IF bStateEntry THEN
             bTxEnable := TRUE;
             tStateTimer(IN := FALSE);
@@ -218,8 +217,7 @@ CASE eState OF
                 eState := E_INU_DriverState.RETRY;
             ELSE
                 uiTxFrameCount := uiTxFrameCount + 1;
-                (* Compute time for UART to shift all bytes out:
-                   bits_per_byte=10 (8N1), result in ms, +5 ms guard *)
+                (* Time for UART to shift all bytes out: 10 bits/byte at baud rate *)
                 dwTxTimeMs := UDINT_TO_DWORD(
                     BYTE_TO_UDINT(byTxLen) * 10_000
                     / DWORD_TO_UDINT(dwBaudRate)) + 5;
@@ -232,7 +230,6 @@ CASE eState OF
 
     (* -------------------------------------------------------- *)
     E_INU_DriverState.TX_WAIT:
-        (* Wait for UART shift register to empty *)
         tStateTimer(IN := TRUE);
         IF tStateTimer.Q THEN
             tStateTimer(IN := FALSE);
@@ -241,7 +238,6 @@ CASE eState OF
 
     (* -------------------------------------------------------- *)
     E_INU_DriverState.TURNAROUND:
-        (* Release RS-485 bus and let it settle before receiving *)
         IF bStateEntry THEN
             bTxEnable := FALSE;
             SysMemSet(pDest := ADR(abyRxBuf), uiValue := 0, uiCount := 64);
@@ -261,7 +257,8 @@ CASE eState OF
     E_INU_DriverState.RX_WAIT:
         tRxTimer(IN := TRUE);
 
-        (* Non-blocking byte-by-byte read; limit iterations per scan *)
+        (* Non-blocking byte accumulation — limit per scan to avoid
+           blocking; at 19200 baud max ~19 bytes/ms arrive            *)
         FOR iRxLoop := 0 TO GVL_INU.INU_MAX_FRAME_LEN - 1 DO
             dwRxRead := SysComRead(
                 hCom      := hCom,
@@ -269,9 +266,8 @@ CASE eState OF
                 ulSize    := 1,
                 ulTimeout := 0,
                 pResult   := ADR(eComResult));
-
             IF dwRxRead > 0 THEN
-                IF INT_TO_BYTE(byRxLen) < 64 THEN
+                IF INT(byRxLen) < GVL_INU.INU_MAX_FRAME_LEN - 1 THEN
                     abyRxBuf[byRxLen] := byRxByte;
                     byRxLen := byRxLen + 1;
                 END_IF
@@ -280,23 +276,12 @@ CASE eState OF
             END_IF
         END_FOR
 
-        (* ====================================================
-           TODO – replace the frame-end detection below with
-           the correct termination condition from the INU spec.
-
-           Option A  (fixed-length response):
-             IF byRxLen >= ExpectedLen THEN → RX_PARSE
-
-           Option B  (EOT-terminated):
-             IF byRxLen > 0 AND abyRxBuf[byRxLen-1] = GVL_INU.INU_EOT THEN → RX_PARSE
-
-           Option C  (length field inside frame):
-             Decode length from header bytes once INU_HDR_LEN
-             bytes have been received, then wait for full frame.
-           ==================================================== *)
-
-        (* Placeholder: treat EOT byte as frame end *)
-        IF byRxLen > 0 AND abyRxBuf[byRxLen - 1] = GVL_INU.INU_EOT THEN
+        (* Frame end detection: 0x0A 0x03 is unambiguous EOF marker
+           (0x0A in payload is always doubled, so 0x0A 0x03 only
+           occurs as the genuine footer)                              *)
+        IF     byRxLen >= 4
+           AND abyRxBuf[byRxLen - 2] = 16#0A
+           AND abyRxBuf[byRxLen - 1] = 16#03 THEN
             tRxTimer(IN := FALSE);
             eState := E_INU_DriverState.RX_PARSE;
         ELSIF tRxTimer.Q THEN
@@ -306,24 +291,26 @@ CASE eState OF
 
     (* -------------------------------------------------------- *)
     E_INU_DriverState.RX_PARSE:
-        (* Save raw frame for diagnostics *)
+        (* Store raw bytes for diagnostics *)
         aResults[iCurrentSlot].byRawFrameLen := byRxLen;
         SysMemCpy(
-            pDest  := ADR(aResults[iCurrentSlot].abyRawFrame),
-            pSrc   := ADR(abyRxBuf),
+            pDest   := ADR(aResults[iCurrentSlot].abyRawFrame),
+            pSrc    := ADR(abyRxBuf),
             uiCount := BYTE_TO_UDINT(byRxLen));
 
-        (* Call response-parser METHOD *)
-        bParseOk := ParseResponse(
-            pBuf   := ADR(abyRxBuf),
-            byLen  := byRxLen,
-            iSlot  := iCurrentSlot);
+        (* Remove stuffing, then validate and decode *)
+        SysMemSet(pDest := ADR(abyRxDestuffed), uiValue := 0, uiCount := 64);
+        byRxDestuffLen := 0;
+        DeStuffRxBuffer();
 
-        IF bParseOk THEN
-            eState := E_INU_DriverState.DISPATCH;
-        ELSE
-            eState := E_INU_DriverState.RETRY;
-        END_IF
+        bParseOk := ParseResponse(
+            pBuf  := ADR(abyRxDestuffed),
+            byLen := byRxDestuffLen,
+            iSlot := iCurrentSlot);
+
+        eState := SEL(bParseOk,
+                      E_INU_DriverState.RETRY,
+                      E_INU_DriverState.DISPATCH);
 
     (* -------------------------------------------------------- *)
     E_INU_DriverState.DISPATCH:
@@ -334,7 +321,6 @@ CASE eState OF
         aResults[iCurrentSlot].dwLastPollTick := dwTickCounter;
         uiRxFrameCount := uiRxFrameCount + 1;
 
-        (* Advance scheduler to next slot *)
         IF iNodeCount_priv > 0 THEN
             iSchedulerIdx := (iSchedulerIdx + 1) MOD iNodeCount_priv;
         END_IF
@@ -363,8 +349,7 @@ CASE eState OF
         bReady    := FALSE;
         bError    := TRUE;
         bTxEnable := FALSE;
-        (* Stay here until operator cycles bEnable *)
-        (* bEnablePrev edge check at top of body will move to DISABLED *)
+        (* Stay here; bEnablePrev edge detection at top transitions to DISABLED *)
 
     ELSE
         eState := E_INU_DriverState.DISABLED;

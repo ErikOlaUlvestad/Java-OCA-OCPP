@@ -1,57 +1,58 @@
 (* ============================================================
    FB_INU_Device.st
-   Per-INU-node function block.
+   Per-INU-node function block.  One instance per physical node.
 
-   One instance per physical INU device on the bus.
    Registers itself with FB_INU_Driver on first enable, then
-   mirrors the driver's result buffer to its own outputs each scan.
+   mirrors the shared result buffer to its outputs each scan, and
+   copies AO/DO commands from its inputs back into the shared
+   buffer so the driver picks them up on the next TX frame.
 
    Call order in main program:
-     1. FB_INU_Driver  (always first)
+     1. FB_INU_Driver  (must run first)
      2. All FB_INU_Device instances
 
-   Write outputs (arAO_Set, wDO_Set):
-     Set the value, then pulse bWriteAO / bWriteDO for one scan.
-     The write request is queued to the driver.
-     NOTE: write command framing is a TODO until the spec is known.
+   Temperature conversion for AI channels with NTC sensors:
+     temp_C := INT_TO_REAL(aiAI_Raw[ch]) * GVL_INU.INU_TEMP_SCALE
+               + GVL_INU.INU_TEMP_OFFSET
+   For 0-10 V / 0-20 mA sensors, scale aiAI_Raw[ch] (0..4000)
+   in the application to engineering units.
    ============================================================ *)
 
 FUNCTION_BLOCK FB_INU_Device
 
 VAR_INPUT
-    bEnable         : BOOL;                     (* FALSE = unregister and go dark    *)
-    pDriver         : POINTER TO FB_INU_Driver; (* ADR(driverInstance) from program  *)
-    byNodeAddr      : BYTE;                     (* INU bus address (1 … 254)         *)
-    tPollCycle      : TIME := T#2S;             (* desired poll interval (advisory)  *)
+    bEnable         : BOOL;
+    pDriver         : POINTER TO FB_INU_Driver;  (* ADR(driverFBinstance)  *)
+    byNodeAddr      : BYTE;                      (* INU address 1..16      *)
+    eCardType       : E_INU_CardType;            (* I30_ANALOG / C2000_ANALOG / DIGITAL *)
+    tPollCycle      : TIME := T#2S;              (* advisory poll interval *)
 
-    (* Write requests — TODO: implement once spec is known *)
-    arAO_Set        : ARRAY[0..7] OF REAL;      (* setpoint values to write          *)
-    bWriteAO        : BOOL;                     (* rising edge triggers AO write     *)
-    wDO_Set         : WORD;                     (* digital output bitmask to write   *)
-    bWriteDO        : BOOL;                     (* rising edge triggers DO write     *)
+    (* AO setpoint commands (ANALOG cards only)
+       Raw range 0..1000  (0 = 0 V / 0 mA,  1000 = 10 V / 20 mA)
+       Written into shared buffer every scan; driver uses on next TX. *)
+    aiAO_Set        : ARRAY[0..7] OF INT;
+
+    (* DO command bitmask (DIGITAL cards only)
+       Bit 0 = DO 1, …, bit 15 = DO 16.
+       Written into shared buffer every scan; driver uses on next TX. *)
+    wDO_Set         : WORD;
 END_VAR
 
 VAR_OUTPUT
-    bValid          : BOOL;                     (* TRUE = data is fresh and valid    *)
-    bComError       : BOOL;                     (* TRUE = consecutive poll failures  *)
+    bValid          : BOOL;       (* TRUE = at least one successful poll  *)
+    bComError       : BOOL;       (* TRUE = consecutive retries exhausted *)
     eDevState       : E_INU_DeviceState;
 
-    (* ---- Analogue inputs ---- *)
-    (* TODO: add named signal aliases (rSupplyTemp, rReturnTemp, …)
-             once the INU data model is confirmed from the spec.     *)
-    arAI            : ARRAY[0..7] OF REAL;      (* engineering values                *)
+    (* AI raw values (ANALOG cards): 0..4000 *)
+    aiAI_Raw        : ARRAY[0..7] OF INT;
 
-    (* ---- Analogue outputs (last written setpoints) ---- *)
-    arAO            : ARRAY[0..7] OF REAL;
+    (* DI bitmask (DIGITAL cards): bit 0 = DI 1 *)
+    wDI             : WORD;
 
-    (* ---- Digital inputs ---- *)
-    (* Use BIT(wDI, n) to extract individual channels                 *)
-    wDI             : WORD;                     (* bitmask                           *)
+    (* Pulse counters (DIGITAL cards): index 0 = DI channel 1, wraps 0..255 *)
+    abyPulseCount   : ARRAY[0..15] OF BYTE;
 
-    (* ---- Digital outputs ---- *)
-    wDO             : WORD;                     (* bitmask                           *)
-
-    (* ---- Diagnostics ---- *)
+    (* Diagnostics *)
     dwPollCount     : DWORD;
     dwErrorCount    : DWORD;
 END_VAR
@@ -61,16 +62,15 @@ VAR
     pResult         : POINTER TO DUT_INU_NodeResult;
     bRegistered     : BOOL;
     byAddrPrev      : BYTE;
+    eCardTypePrev   : E_INU_CardType;
     bEnablePrev     : BOOL;
-    bWriteAO_Prev   : BOOL;
-    bWriteDO_Prev   : BOOL;
 END_VAR
 
 (* ============================================================
    MAIN CYCLIC BODY
    ============================================================ *)
 
-(* --- Falling edge on bEnable → clean up --- *)
+(* Falling edge on bEnable → unregister *)
 IF bEnablePrev AND NOT bEnable THEN
     bRegistered := FALSE;
     iSlot       := -1;
@@ -81,19 +81,21 @@ IF bEnablePrev AND NOT bEnable THEN
 END_IF
 bEnablePrev := bEnable;
 
-IF NOT bEnable THEN
-    RETURN;
-END_IF
+IF NOT bEnable THEN RETURN; END_IF
 
-(* --- Validate driver pointer --- *)
 IF pDriver = 0 THEN
     eDevState := E_INU_DeviceState.UNREGISTERED;
     RETURN;
 END_IF
 
-(* --- Register (or re-register on address change) --- *)
-IF NOT bRegistered OR byNodeAddr <> byAddrPrev THEN
-    iSlot := pDriver^.RegisterDevice(byAddr := byNodeAddr);
+(* Register (or re-register on address / card-type change) *)
+IF NOT bRegistered
+   OR byNodeAddr  <> byAddrPrev
+   OR eCardType   <> eCardTypePrev THEN
+
+    iSlot := pDriver^.RegisterDevice(
+                 byAddr    := byNodeAddr,
+                 eCardType := eCardType);
 
     IF iSlot >= 0 THEN
         pResult     := pDriver^.GetResultPtr(iSlot := iSlot);
@@ -102,55 +104,36 @@ IF NOT bRegistered OR byNodeAddr <> byAddrPrev THEN
                            E_INU_DeviceState.UNREGISTERED,
                            E_INU_DeviceState.REGISTERED);
     ELSE
-        (* Driver table full — increase GVL_INU.INU_MAX_DEVICES *)
         bRegistered := FALSE;
         eDevState   := E_INU_DeviceState.UNREGISTERED;
+        (* Driver table full — increase GVL_INU.INU_MAX_DEVICES *)
     END_IF
 
-    byAddrPrev := byNodeAddr;
-    RETURN;   (* let registration complete before first read *)
+    byAddrPrev    := byNodeAddr;
+    eCardTypePrev := eCardType;
+    RETURN;
 END_IF
 
-(* --- Mirror driver result buffer to outputs --- *)
-IF pResult <> 0 THEN
-    bValid       := pResult^.bDataValid;
-    bComError    := pResult^.bComError;
-    dwPollCount  := pResult^.dwPollCount;
-    dwErrorCount := pResult^.dwErrorCount;
+IF pResult = 0 THEN RETURN; END_IF
 
-    IF bValid THEN
-        arAI      := pResult^.arAI;
-        arAO      := pResult^.arAO;
-        wDI       := pResult^.wDI;
-        wDO       := pResult^.wDO;
-        eDevState := E_INU_DeviceState.DATA_VALID;
-    END_IF
+(* ---- Write AO/DO commands into shared buffer (every scan) ---- *)
+(* The driver reads these when it next builds the TX frame.       *)
+pResult^.aiAO_Cmd := aiAO_Set;
+pResult^.wDO_Cmd  := wDO_Set;
 
-    IF bComError THEN
-        eDevState := E_INU_DeviceState.COM_ERROR;
-    END_IF
+(* ---- Read back process data from shared buffer ---- *)
+bValid       := pResult^.bDataValid;
+bComError    := pResult^.bComError;
+dwPollCount  := pResult^.dwPollCount;
+dwErrorCount := pResult^.dwErrorCount;
+
+IF bValid THEN
+    aiAI_Raw      := pResult^.aiAI_Raw;
+    wDI           := pResult^.wDI;
+    abyPulseCount := pResult^.abyPulseCount;
+    eDevState     := E_INU_DeviceState.DATA_VALID;
 END_IF
 
-(* ====================================================
-   TODO – write request handling (AO + DO)
-
-   When the spec is confirmed and FB_INU_Driver has a
-   write-command path, replace the stubs below.
-
-   Example for AO write (rising edge on bWriteAO):
-     IF bWriteAO AND NOT bWriteAO_Prev THEN
-         pDriver^.QueueWriteAO(
-             byAddr := byNodeAddr,
-             arData := arAO_Set);
-     END_IF
-
-   Example for DO write (rising edge on bWriteDO):
-     IF bWriteDO AND NOT bWriteDO_Prev THEN
-         pDriver^.QueueWriteDO(
-             byAddr := byNodeAddr,
-             wMask  := wDO_Set);
-     END_IF
-   ==================================================== *)
-
-bWriteAO_Prev := bWriteAO;
-bWriteDO_Prev := bWriteDO;
+IF bComError THEN
+    eDevState := E_INU_DeviceState.COM_ERROR;
+END_IF
